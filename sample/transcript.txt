@@ -1,0 +1,6 @@
+Priya: Thanks everyone for joining the sprint planning. Goal is to ship the payments revamp.
+Rahul: We decided to go with Stripe instead of building our own gateway.
+Priya: Great. Rahul will finish the Stripe integration by Friday.
+Ananya: I will write the test cases for checkout by next week.
+Priya: Karan should update the API docs tomorrow, it's urgent.
+Rahul: We agreed to freeze new features after the 15th.

@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meeting-to-Execution</title>
+<style>
+  :root { --bg:#f7f7f8; --card:#fff; --text:#1c1c1e; --muted:#6b6b70; --line:#e3e3e6; --accent:#4f46e5; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161618; --card:#202023; --text:#ececef; --muted:#9a9aa0; --line:#333338; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width: 960px; margin: 0 auto; padding: 24px 16px; display:grid; gap:20px; }
+  h1 { font-size: 1.4rem; margin:0; } h2 { font-size:1rem; margin:0 0 10px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  input, textarea, select { width:100%; padding:8px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit; }
+  textarea { min-height:160px; margin:8px 0; }
+  button { background:var(--accent); color:#fff; border:0; padding:8px 16px; border-radius:8px; cursor:pointer; font:inherit; }
+  button:disabled { opacity:.5; }
+  .muted { color:var(--muted); font-size:.9rem; }
+  table { width:100%; border-collapse:collapse; font-size:.9rem; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  .tbl { overflow-x:auto; }
+  .pill { padding:2px 8px; border-radius:99px; font-size:.75rem; border:1px solid var(--line); }
+  .high { color:#dc2626; border-color:#dc2626; }
+  ul { margin:6px 0 0; padding-left:20px; }
+  nav { display:flex; gap:8px; flex-wrap:wrap; }
+  nav button, .ghost { background:var(--card); color:var(--text); border:1px solid var(--line); }
+  nav button.active { background:var(--accent); color:#fff; }
+  .view { display:grid; gap:20px; } [hidden] { display:none !important; }
+  .danger { background:#dc2626; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:12px; }
+  .stats strong { display:block; font-size:1.6rem; }
+  .bar { display:grid; grid-template-columns:110px 1fr 32px; gap:8px; align-items:center; margin:6px 0; font-size:.9rem; }
+  .bar i { display:block; height:10px; border-radius:5px; background:var(--accent); }
+  td input, td select { min-width:90px; }
+  audio { width:100%; margin-top:8px; }
+  pre { white-space:pre-wrap; font:inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Meeting-to-Execution Platform</h1>
+
+  <nav>
+    <button data-view="new">New meeting</button>
+    <button data-view="approvals">Approvals <span id="count"></span></button>
+    <button data-view="board">Task board</button>
+    <button data-view="history">History</button>
+    <button data-view="analytics">Analytics</button>
+  </nav>
+
+  <div class="view" id="v-new">
+  <section class="card">
+    <h2>New meeting</h2>
+    <input id="title" placeholder="Meeting title">
+    <textarea id="transcript" placeholder="Paste transcript or notes here..."></textarea>
+    <button id="go">Extract action items</button>
+    <span id="msg" class="muted"></span>
+  </section>
+
+  <section class="card">
+    <h2>Or upload a recording</h2>
+    <div class="muted">Uses the title above. You check and approve the transcript before any tasks are extracted.</div>
+    <div class="row"><input type="file" id="file" accept="audio/*,video/mp4,video/webm"><button id="upload">Transcribe</button></div>
+    <span id="amsg" class="muted"></span>
+  </section>
+
+  <section class="card" id="result" hidden>
+    <h2>Latest meeting summary</h2>
+    <p id="summary"></p>
+    <strong>Decisions</strong><ul id="decisions"></ul>
+  </section>
+  </div>
+
+  <div class="view" id="v-approvals" hidden>
+  <section class="card"><h2>Audio transcripts to approve</h2><div id="drafts"></div></section>
+  <section class="card">
+    <h2>Tasks to approve</h2>
+    <div class="muted">Edit anything that was extracted wrongly, then approve or reject.</div>
+    <div class="tbl"><table>
+      <thead><tr><th>Task</th><th>Owner</th><th>Due</th><th>Priority</th><th></th></tr></thead>
+      <tbody id="pending"></tbody>
+    </table></div>
+  </section>
+  </div>
+
+  <div class="view" id="v-board" hidden>
+
+  <section class="card">
+    <h2>Task board</h2>
+    <div class="muted" style="margin-bottom:8px">
+      Filter: <select id="filter" style="width:auto">
+        <option value="">All</option><option value="todo">To do</option>
+        <option value="in_progress">In progress</option><option value="done">Done</option>
+      </select>
+    </div>
+    <div class="tbl"><table>
+      <thead><tr><th>Task</th><th>Owner</th><th>Due</th><th>Priority</th><th>Status</th><th></th></tr></thead>
+      <tbody id="tasks"></tbody>
+    </table></div>
+  </section>
+  </div>
+
+  <div class="view" id="v-history" hidden>
+  <section class="card">
+    <h2>Meeting history</h2>
+    <input id="search" placeholder="Search titles and transcripts">
+    <div class="tbl"><table>
+      <thead><tr><th>Meeting</th><th>Date</th><th>Tasks</th><th>Done</th><th>Pending</th><th></th></tr></thead>
+      <tbody id="meetings"></tbody>
+    </table></div>
+  </section>
+  <section class="card" id="detail" hidden></section>
+  </div>
+
+  <div class="view" id="v-analytics" hidden><div class="stats" id="stats"></div><div class="view" id="charts"></div></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, opts) {
+  const headers = opts?.body instanceof FormData ? {} : {"Content-Type":"application/json"};
+  const r = await fetch("/api" + path, { headers, ...opts });
+  if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+  return r.json();
+}
+
+async function loadTasks() {
+  const f = $("filter").value;
+  const tasks = await api("/tasks" + (f ? `?status=${f}` : ""));
+  $("tasks").innerHTML = tasks.map(t => `
+    <tr>
+      <td>${esc(t.description)}</td><td>${esc(t.owner)}</td><td>${esc(t.due_date || "-")}</td>
+      <td><span class="pill ${t.priority === 'high' ? 'high' : ''}">${esc(t.priority)}</span></td>
+      <td><select onchange="setStatus(${t.id}, this.value)">
+        ${["todo","in_progress","done"].map(s => `<option value="${s}" ${s===t.status?"selected":""}>${s.replace("_"," ")}</option>`).join("")}
+      </select></td>
+      <td><button onclick="del(${t.id})" style="background:#dc2626">×</button></td>
+    </tr>`).join("") || `<tr><td colspan="6" class="muted">No tasks yet.</td></tr>`;
+}
+async function setStatus(id, status) { await api(`/tasks/${id}`, {method:"PATCH", body:JSON.stringify({status})}); loadTasks(); }
+async function del(id) { await api(`/tasks/${id}`, {method:"DELETE"}); loadTasks(); }
+
+function showMeeting(m) {
+  $("summary").textContent = m.summary;
+  $("decisions").innerHTML = m.decisions.map(d => `<li>${esc(d)}</li>`).join("") || "<li class='muted'>None detected</li>";
+  $("result").hidden = false;
+  $("msg").textContent = `${m.tasks.length} tasks extracted. Review them under Approvals.`;
+}
+
+$("go").onclick = async () => {
+  const title = $("title").value.trim(), transcript = $("transcript").value.trim();
+  if (!title || !transcript) { $("msg").textContent = "Title and transcript required."; return; }
+  $("go").disabled = true; $("msg").textContent = "Analysing...";
+  try {
+    showMeeting(await api("/meetings", {method:"POST", body:JSON.stringify({title, transcript})}));
+    loadPending();
+  } catch (e) { $("msg").textContent = "Error: " + e.message; }
+  $("go").disabled = false;
+};
+
+$("upload").onclick = async () => {
+  const title = $("title").value.trim(), file = $("file").files[0];
+  if (!title || !file) { $("amsg").textContent = "Title and audio file required."; return; }
+  const body = new FormData(); body.append("title", title); body.append("file", file);
+  $("upload").disabled = true; $("amsg").textContent = "Transcribing... the first run also downloads the model.";
+  try {
+    await api("/audio", {method:"POST", body});
+    $("file").value = ""; $("amsg").textContent = "";
+    show("approvals");
+  } catch (e) { $("amsg").textContent = "Error: " + e.message; }
+  $("upload").disabled = false;
+};
+
+async function loadDrafts() {
+  const drafts = await api("/audio");
+  // Keep text the user is still editing when the list is redrawn.
+  const edits = Object.fromEntries([...document.querySelectorAll("#drafts textarea")].map(t => [t.id, t.value]));
+  $("drafts").innerHTML = drafts.map(d => `
+    <div style="margin-bottom:16px">
+      <input id="dt-${d.id}" value="${esc(d.title)}">
+      <audio controls src="/api/audio/${d.id}/file"></audio>
+      <textarea id="dx-${d.id}">${esc(edits[`dx-${d.id}`] ?? d.transcript)}</textarea>
+      <div class="muted">Tip: add speaker names (e.g. "Rahul: I will...") so tasks get the right owner.</div>
+      <div class="row"><button onclick="approveDraft(${d.id}, this)">Approve and extract</button>
+      <button class="danger" onclick="rejectDraft(${d.id})">Reject</button></div>
+    </div>`).join("") || `<div class="muted">No transcripts waiting.</div>`;
+  return drafts.length;
+}
+
+async function loadPending() {
+  const [tasks, drafts] = await Promise.all([api("/tasks?approval=pending"), loadDrafts()]);
+  $("pending").innerHTML = tasks.map(t => `
+    <tr id="p-${t.id}">
+      <td><input name="description" value="${esc(t.description)}"></td>
+      <td><input name="owner" value="${esc(t.owner)}"></td>
+      <td><input name="due_date" type="date" value="${esc(t.due_date || "")}"></td>
+      <td><select name="priority">${["low","medium","high"].map(p => `<option ${p===t.priority?"selected":""}>${p}</option>`).join("")}</select></td>
+      <td style="white-space:nowrap"><button onclick="decide(${t.id}, 'approved')">Approve</button>
+        <button class="danger" onclick="decide(${t.id}, 'rejected')">Reject</button></td>
+    </tr>`).join("") || `<tr><td colspan="5" class="muted">Nothing waiting for approval.</td></tr>`;
+  $("count").textContent = tasks.length + drafts ? `(${tasks.length + drafts})` : "";
+}
+
+// Runs a change, shows any failure, then redraws the current tab.
+async function act(fn) {
+  try { await fn(); } catch (e) { alert("Error: " + e.message); }
+  refresh();
+}
+function decide(id, approval) {
+  const row = $(`p-${id}`), body = {approval};
+  for (const name of ["description", "owner", "due_date", "priority"]) body[name] = row.querySelector(`[name=${name}]`).value.trim();
+  body.due_date ||= null; body.owner ||= "Unassigned";
+  // Remove only this row so that unsaved edits in other rows survive.
+  api(`/tasks/${id}`, {method:"PATCH", body:JSON.stringify(body)}).then(() => {
+    row.remove();
+    const left = document.querySelectorAll("#pending tr[id]").length + document.querySelectorAll("#drafts textarea").length;
+    $("count").textContent = left ? `(${left})` : "";
+  }).catch(e => alert("Error: " + e.message));
+}
+function approveDraft(id, button) {
+  button.disabled = true; button.textContent = "Extracting...";
+  act(async () => showMeeting(await api(`/audio/${id}/approve`, {method:"POST",
+    body:JSON.stringify({title:$(`dt-${id}`).value.trim(), transcript:$(`dx-${id}`).value.trim()})})));
+}
+function rejectDraft(id) {
+  if (confirm("Delete this recording and transcript?")) act(() => api(`/audio/${id}`, {method:"DELETE"}));
+}
+
+async function loadMeetings() {
+  const rows = await api(`/meetings?q=${encodeURIComponent($("search").value.trim())}`);
+  $("meetings").innerHTML = rows.map(m => `
+    <tr>
+      <td>${esc(m.title)}${m.has_audio ? " 🎙" : ""}</td><td>${esc(m.created_at.slice(0, 10))}</td>
+      <td>${m.tasks}</td><td>${m.done}</td><td>${m.pending}</td>
+      <td style="white-space:nowrap"><button class="ghost" onclick="openMeeting(${m.id})">View</button>
+        <button class="danger" onclick="deleteMeeting(${m.id})">×</button></td>
+    </tr>`).join("") || `<tr><td colspan="6" class="muted">No meetings found.</td></tr>`;
+}
+async function openMeeting(id) {
+  const m = await api(`/meetings/${id}`);
+  $("detail").innerHTML = `
+    <h2>${esc(m.title)}</h2><p>${esc(m.summary)}</p>
+    ${m.has_audio ? `<audio controls src="/api/meetings/${m.id}/audio"></audio>` : ""}
+    <strong>Decisions</strong><ul>${m.decisions.map(d => `<li>${esc(d)}</li>`).join("") || "<li class='muted'>None</li>"}</ul>
+    <strong>Tasks</strong><ul>${m.tasks.map(t => `<li>${esc(t.description)} (${esc(t.owner)}, ${esc(t.approval === "approved" ? t.status.replace("_", " ") : t.approval)})</li>`).join("") || "<li class='muted'>None</li>"}</ul>
+    <details><summary>Transcript</summary><pre>${esc(m.transcript)}</pre></details>`;
+  $("detail").hidden = false;
+}
+function deleteMeeting(id) {
+  if (confirm("Delete this meeting and its tasks?")) { $("detail").hidden = true; act(() => api(`/meetings/${id}`, {method:"DELETE"})); }
+}
+
+async function loadAnalytics() {
+  const a = await api("/analytics");
+  $("stats").innerHTML = [["Meetings", a.meetings], ["Approved tasks", a.tasks], ["Completed", a.completion_rate + "%"], ["Overdue", a.overdue]]
+    .map(([k, v]) => `<div class="card"><span class="muted">${k}</span><strong>${v}</strong></div>`).join("");
+  $("charts").innerHTML = [["By status", a.by_status], ["By priority", a.by_priority], ["By owner", a.by_owner], ["Approval", a.by_approval]]
+    .map(([title, data]) => {
+      const max = Math.max(1, ...Object.values(data));
+      return `<section class="card"><h2>${title}</h2>${Object.entries(data).map(([k, n]) =>
+        `<div class="bar"><span>${esc(k.replace("_", " "))}</span><span><i style="width:${100 * n / max}%"></i></span><span>${n}</span></div>`).join("") || '<div class="muted">No data yet.</div>'}</section>`;
+    }).join("");
+}
+
+const loaders = {new: () => {}, approvals: () => {}, board: loadTasks, history: loadMeetings, analytics: loadAnalytics};
+let current = "new";
+function refresh() { loaders[current](); loadPending(); }
+function show(view) {
+  current = view;
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("active", b.dataset.view === view));
+  for (const v in loaders) $(`v-${v}`).hidden = v !== view;
+  refresh();
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => show(b.dataset.view));
+$("filter").onchange = loadTasks;
+$("search").oninput = loadMeetings;
+show("new");
+</script>
+</body>
+</html>
