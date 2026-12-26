@@ -1,5 +1,6 @@
 
 import io
+from backend.app import main as main_module
 
 from fastapi.testclient import TestClient
 
@@ -108,3 +109,84 @@ def test_approval_history_analytics_and_audio(tmp_path, monkeypatch):
             headers=headers
         )
         assert bad.status_code == 400
+
+def test_smart_task_assignment(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "assignment.db"))
+
+    monkeypatch.setattr(
+        main_module,
+        "extract",
+        lambda transcript: {
+            "summary": "Project planning meeting.",
+            "decisions": [],
+            "tasks": [{
+                "description": "Prepare project report",
+                "owner": "Unassigned",
+                "suggested_owner": "Rahul",
+                "assignment_reason": "Rahul volunteered to prepare the report.",
+                "due_date": None,
+                "priority": "medium"
+            }]
+        }
+    )
+
+    with TestClient(app) as c:
+        headers = get_auth_headers(c)
+
+        response = c.post(
+            "/api/meetings",
+            json={
+                "title": "Project Meeting",
+                "transcript": "Rahul volunteered to prepare the report."
+            },
+            headers=headers
+        )
+
+        assert response.status_code == 200
+
+        task = response.json()["tasks"][0]
+        task_id = task["id"]
+
+        assert task["suggested_owner"] == "Rahul"
+        assert task["owner"] == "Unassigned"
+
+        # Accept AI suggestion
+        response = c.patch(
+            f"/api/tasks/{task_id}",
+            json={"assignment_status": "accepted"},
+            headers=headers
+        )
+
+        assert response.status_code == 200
+        assert response.json()["owner"] == "Rahul"
+        assert response.json()["assignment_status"] == "accepted"
+
+        # Manually assign another person
+        response = c.patch(
+            f"/api/tasks/{task_id}",
+            json={"owner": "Manthan"},
+            headers=headers
+        )
+
+        assert response.status_code == 200
+        assert response.json()["owner"] == "Manthan"
+        assert response.json()["assignment_status"] == "manually_assigned"
+
+        # Mark task as unassigned
+        response = c.patch(
+            f"/api/tasks/{task_id}",
+            json={"assignment_status": "unassigned"},
+            headers=headers
+        )
+
+        assert response.status_code == 200
+        assert response.json()["owner"] == "Unassigned"
+
+        # Reject invalid assignment status
+        response = c.patch(
+            f"/api/tasks/{task_id}",
+            json={"assignment_status": "invalid"},
+            headers=headers
+        )
+
+        assert response.status_code == 400

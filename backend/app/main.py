@@ -19,7 +19,15 @@ from .auth_schemas import UserRegister, UserOut, Token
 from .dependencies import get_current_user
 from .db import get_conn, init_db
 from .extractor import extract
-from .schemas import MeetingIn, MeetingOut, TaskOut, TaskUpdate
+from .schemas import (
+    MeetingIn,
+    MeetingOut,
+    TaskOut,
+    TaskUpdate,
+    TaskCommentCreate,
+    TaskCommentOut
+)
+from .notifications import send_email
 
 
 VALID_STATUS = {"todo", "in_progress", "done"}
@@ -104,6 +112,7 @@ def get_me(current_user: dict = Depends(get_current_user)):
 
 # ---------------- MEETING HELPERS ----------------
 
+
 def _meeting(conn, meeting_id: int, user_id: int) -> MeetingOut:
     m = conn.execute(
         "SELECT * FROM meetings WHERE id=? AND user_id=?",
@@ -122,12 +131,16 @@ def _meeting(conn, meeting_id: int, user_id: int) -> MeetingOut:
         id=m["id"],
         title=m["title"],
         summary=m["summary"],
-        decisions=json.loads(m["decisions"]),
+        discussion_points=json.loads(m["discussion_points"] or "[]"),
+        decisions=json.loads(m["decisions"] or "[]"),
+        risks=json.loads(m["risks"] or "[]"),
+        deadlines=json.loads(m["deadlines"] or "[]"),
         tasks=[TaskOut(**dict(t)) for t in tasks],
         transcript=m["transcript"],
         created_at=m["created_at"],
-        has_audio=bool(m["audio_file"]),
+        has_audio=bool(m["audio_file"])
     )
+
 
 
 def _insert_meeting(
@@ -141,14 +154,18 @@ def _insert_meeting(
 
     cur = conn.execute(
         """INSERT INTO meetings
-           (user_id, title, transcript, summary, decisions, audio_file)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+           (user_id, title, transcript, summary, decisions,
+            discussion_points, risks, deadlines, audio_file)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             user_id,
             title,
             transcript,
             result.get("summary", ""),
             json.dumps(result.get("decisions", [])),
+            json.dumps(result.get("discussion_points", [])),
+            json.dumps(result.get("risks", [])),
+            json.dumps(result.get("deadlines", [])),
             audio_file
         )
     )
@@ -156,21 +173,37 @@ def _insert_meeting(
     mid = cur.lastrowid
 
     for t in result.get("tasks", []):
+        owner = t.get("owner") or "Unassigned"
+        suggested_owner = t.get("suggested_owner")
+
+        # Explicitly assigned tasks do not need a suggestion.
+        if owner != "Unassigned":
+            suggested_owner = None
+            assignment_status = "explicit"
+        elif suggested_owner:
+            assignment_status = "pending"
+        else:
+            assignment_status = "unassigned"
+
         conn.execute(
             """INSERT INTO tasks
-               (meeting_id, description, owner, due_date, priority, approval)
-               VALUES (?, ?, ?, ?, ?, 'pending')""",
+               (meeting_id, description, owner, due_date, priority,
+                approval, suggested_owner, assignment_reason,
+                assignment_status)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
             (
                 mid,
                 t["description"],
-                t.get("owner") or "Unassigned",
+                owner,
                 t.get("due_date"),
-                t.get("priority", "medium")
+                t.get("priority", "medium"),
+                suggested_owner,
+                t.get("assignment_reason"),
+                assignment_status
             )
         )
 
     return _meeting(conn, mid, user_id)
-
 
 # ---------------- MEETINGS ----------------
 
@@ -449,6 +482,8 @@ def list_tasks(
         return [TaskOut(**dict(r)) for r in rows]
 
 
+
+
 @app.patch("/api/tasks/{task_id}", response_model=TaskOut)
 def update_task(
     task_id: int,
@@ -467,19 +502,21 @@ def update_task(
         ("priority", VALID_PRIORITY)
     ):
         if key in fields and fields[key] not in allowed:
-            raise HTTPException(400, f"{key} must be one of {sorted(allowed)}")
-
-    if not fields:
-        raise HTTPException(400, "Nothing to update")
+            raise HTTPException(
+                400, f"{key} must be one of {sorted(allowed)}"
+            )
 
     user_id = current_user["id"]
+    notifications_to_send = []
 
     with get_conn() as conn:
         task = conn.execute(
             """
-            SELECT tasks.approval
+            SELECT tasks.*, meetings.title AS meeting_title,
+                   users.email AS creator_email
             FROM tasks
             JOIN meetings ON meetings.id = tasks.meeting_id
+            JOIN users ON users.id = meetings.user_id
             WHERE tasks.id=? AND meetings.user_id=?
             """,
             (task_id, user_id)
@@ -488,13 +525,57 @@ def update_task(
         if not task:
             raise HTTPException(404, "Task not found")
 
+        old_owner = task["owner"]
+        old_approval = task["approval"]
+
+        assignment_status = fields.get("assignment_status")
+
+        if assignment_status:
+            if assignment_status == "accepted":
+                if "owner" in fields:
+                    raise HTTPException(
+                        400, "Do not provide an owner when accepting a suggestion"
+                    )
+
+                if not task["suggested_owner"]:
+                    raise HTTPException(
+                        400, "No suggested owner is available"
+                    )
+
+                fields["owner"] = task["suggested_owner"]
+
+            elif assignment_status == "manually_assigned":
+                if not fields.get("owner"):
+                    raise HTTPException(
+                        400, "Provide an owner for manual assignment"
+                    )
+
+            elif assignment_status == "unassigned":
+                fields["owner"] = "Unassigned"
+
+            else:
+                raise HTTPException(
+                    400,
+                    "assignment_status must be accepted, "
+                    "manually_assigned or unassigned"
+                )
+
+        elif "owner" in fields:
+            fields["assignment_status"] = (
+                "unassigned"
+                if fields["owner"] == "Unassigned"
+                else "manually_assigned"
+            )
+
+        if not fields:
+            raise HTTPException(400, "Nothing to update")
+
         if (
             "status" in fields
             and fields.get("approval", task["approval"]) != "approved"
         ):
             raise HTTPException(
-                409,
-                "Approve the task before changing its status"
+                409, "Approve the task before changing its status"
             )
 
         sets = ", ".join(f"{key}=?" for key in fields)
@@ -516,7 +597,49 @@ def update_task(
             (task_id,)
         ).fetchone()
 
-        return TaskOut(**dict(updated))
+        result = TaskOut(**dict(updated))
+
+        # Prepare notifications only for actual changes.
+        if (
+            fields.get("approval") == "approved"
+            and old_approval != "approved"
+        ):
+            notifications_to_send.append((
+                "Task approved in MeetFlow",
+                f"""Hello,
+
+A task from your meeting "{task['meeting_title']}" has been approved.
+
+Task: {task['description']}
+Owner: {result.owner}
+
+Log in to MeetFlow to view the task."""
+            ))
+
+        if (
+            "owner" in fields
+            and result.owner != old_owner
+            and result.owner != "Unassigned"
+        ):
+            notifications_to_send.append((
+                "Task reassigned in MeetFlow",
+                f"""Hello,
+
+A task from your meeting "{task['meeting_title']}" has been reassigned.
+
+Task: {task['description']}
+New owner: {result.owner}
+
+Log in to MeetFlow to view the task."""
+            ))
+
+        creator_email = task["creator_email"]
+
+    # Send emails after the database transaction completes.
+    for subject, message in notifications_to_send:
+        send_email(creator_email, subject, message)
+
+    return result
 
 
 @app.delete("/api/tasks/{task_id}")
@@ -540,6 +663,205 @@ def delete_task(
             raise HTTPException(404, "Task not found")
 
     return {"ok": True}
+
+
+
+# ---------------- TASK COMMENTS ----------------
+
+@app.post(
+    "/api/tasks/{task_id}/comments",
+    response_model=TaskCommentOut
+)
+def add_task_comment(
+    task_id: int,
+    body: TaskCommentCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    user_id = current_user["id"]
+
+    with get_conn() as conn:
+        task = conn.execute(
+            """
+            SELECT tasks.id FROM tasks
+JOIN meetings ON meetings.id = tasks.meeting_id
+WHERE tasks.id=? AND meetings.user_id=?
+            """,
+            (task_id, user_id)
+        ).fetchone()
+
+        if not task:
+            raise HTTPException(404, "Task not found")
+
+        cur = conn.execute(
+            """
+            INSERT INTO task_comments (task_id, user_id, comment)
+            VALUES (?, ?, ?)
+            """,
+            (task_id, user_id, body.comment.strip())
+        )
+
+        row = conn.execute(
+            """
+            SELECT task_comments.*, users.email AS author
+            FROM task_comments
+            JOIN users ON users.id = task_comments.user_id
+            WHERE task_comments.id=?
+            """,
+            (cur.lastrowid,)
+        ).fetchone()
+
+        return TaskCommentOut(**dict(row))
+
+
+@app.get(
+    "/api/tasks/{task_id}/comments",
+    response_model=list[TaskCommentOut]
+)
+def get_task_comments(
+    task_id: int,
+    current_user: dict = Depends(get_current_user)
+):
+    user_id = current_user["id"]
+
+    with get_conn() as conn:
+        task = conn.execute(
+            """
+            SELECT tasks.id FROM tasks
+JOIN meetings ON meetings.id = tasks.meeting_id
+WHERE tasks.id=? AND meetings.user_id=?
+            """,
+            (task_id, user_id)
+        ).fetchone()
+
+        if not task:
+            raise HTTPException(404, "Task not found")
+
+        rows = conn.execute(
+            """
+            SELECT task_comments.*, users.email AS author
+            FROM task_comments
+            JOIN users ON users.id = task_comments.user_id
+            WHERE task_comments.task_id=?
+            ORDER BY task_comments.id
+            """,
+            (task_id,)
+        ).fetchall()
+
+        return [TaskCommentOut(**dict(row)) for row in rows]
+
+
+@app.delete("/api/tasks/{task_id}/comments/{comment_id}")
+def delete_task_comment(
+    task_id: int,
+    comment_id: int,
+    current_user: dict = Depends(get_current_user)
+):
+    user_id = current_user["id"]
+
+    with get_conn() as conn:
+        result = conn.execute(
+            """
+            DELETE FROM task_comments
+            WHERE id=?
+              AND task_id=?
+              AND user_id=?
+              AND task_id IN (
+                  SELECT tasks.id
+                  FROM tasks
+                  JOIN meetings ON meetings.id = tasks.meeting_id
+                  WHERE meetings.user_id=?
+              )
+            """,
+            (comment_id, task_id, user_id, user_id)
+        )
+
+        if result.rowcount == 0:
+            raise HTTPException(
+                404, "Comment not found or you cannot delete it"
+            )
+
+    return {"ok": True}
+
+
+# ---------------- ADVANCED SEARCH & FILTERS ----------------
+
+@app.get("/api/search/meetings", response_model=list[MeetingOut])
+def search_meetings(
+    q: str = "",
+    current_user: dict = Depends(get_current_user)
+):
+    user_id = current_user["id"]
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id
+            FROM meetings
+            WHERE user_id=?
+              AND (
+                  title LIKE ?
+                  OR transcript LIKE ?
+                  OR summary LIKE ?
+              )
+            ORDER BY created_at DESC
+            """,
+            (user_id, f"%{q}%", f"%{q}%", f"%{q}%")
+        ).fetchall()
+
+        return [
+            _meeting(conn, row["id"], user_id)
+            for row in rows
+        ]
+
+
+@app.get("/api/search/tasks", response_model=list[TaskOut])
+def search_tasks(
+    q: str = "",
+    status: str | None = None,
+    priority: str | None = None,
+    owner: str | None = None,
+    approval: str | None = None,
+    current_user: dict = Depends(get_current_user)
+):
+    user_id = current_user["id"]
+
+    query = """
+        SELECT tasks.*
+        FROM tasks
+        JOIN meetings ON meetings.id = tasks.meeting_id
+        WHERE meetings.user_id=?
+    """
+
+    params = [user_id]
+
+    if q:
+        query += " AND tasks.description LIKE ?"
+        params.append(f"%{q}%")
+
+    if status:
+        query += " AND tasks.status=?"
+        params.append(status)
+
+    if priority:
+        query += " AND tasks.priority=?"
+        params.append(priority)
+
+    if owner:
+        query += " AND tasks.owner LIKE ?"
+        params.append(f"%{owner}%")
+
+    if approval:
+        query += " AND tasks.approval=?"
+        params.append(approval)
+
+    query += " ORDER BY tasks.created_at DESC"
+
+    with get_conn() as conn:
+        rows = conn.execute(query, params).fetchall()
+        return [TaskOut(**dict(row)) for row in rows]
+
+
+
 
 
 # ---------------- ANALYTICS ----------------
