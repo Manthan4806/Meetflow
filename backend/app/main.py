@@ -1,6 +1,8 @@
 
 import json
 import sqlite3
+import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -25,7 +27,8 @@ from .schemas import (
     TaskOut,
     TaskUpdate,
     TaskCommentCreate,
-    TaskCommentOut
+    TaskCommentOut,
+    WorkspaceInvite
 )
 from .notifications import send_email
 
@@ -109,21 +112,355 @@ def login(form: OAuth2PasswordRequestForm = Depends()):
 def get_me(current_user: dict = Depends(get_current_user)):
     return current_user
 
+# ---------------- WORKSPACE MANAGEMENT ----------------
+
+@app.post("/api/workspaces")
+def create_workspace(
+    body: dict,
+    current_user: dict = Depends(get_current_user)
+):
+    name = body.get("name", "").strip()
+
+    if not name:
+        raise HTTPException(400, "Workspace name is required")
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO workspaces (name, created_by)
+            VALUES (?, ?)
+            """,
+            (name, current_user["id"])
+        )
+
+        workspace_id = cur.lastrowid
+
+        conn.execute(
+            """
+            INSERT INTO workspace_members
+            (workspace_id, user_id, role)
+            VALUES (?, ?, 'admin')
+            """,
+            (workspace_id, current_user["id"])
+        )
+
+        return {
+            "id": workspace_id,
+            "name": name,
+            "created_by": current_user["id"],
+            "role": "admin",
+            "message": "Workspace created successfully"
+        }
+
+
+@app.get("/api/workspaces")
+def get_workspaces(
+    current_user: dict = Depends(get_current_user)
+):
+    with get_conn() as conn:
+        workspaces = conn.execute(
+            """
+            SELECT
+                w.id,
+                w.name,
+                w.created_by,
+                w.created_at,
+                wm.role
+            FROM workspaces w
+            JOIN workspace_members wm
+                ON w.id = wm.workspace_id
+            WHERE wm.user_id = ?
+            ORDER BY w.id DESC
+            """,
+            (current_user["id"],)
+        ).fetchall()
+
+        return [dict(workspace) for workspace in workspaces]
+
+@app.get("/api/workspaces/{workspace_id}/members")
+def list_workspace_members(
+    workspace_id: int,
+    current_user: dict = Depends(get_current_user)
+):
+    with get_conn() as conn:
+
+        # Check whether the current user belongs to this workspace.
+        membership = conn.execute(
+            """
+            SELECT id
+            FROM workspace_members
+            WHERE workspace_id=? AND user_id=?
+            """,
+            (workspace_id, current_user["id"])
+        ).fetchone()
+
+        if not membership:
+            raise HTTPException(
+                403,
+                "You are not a member of this workspace"
+            )
+
+        members = conn.execute(
+            """
+            SELECT
+                u.id,
+                u.email,
+                wm.role,
+                wm.joined_at
+            FROM workspace_members wm
+            JOIN users u ON u.id = wm.user_id
+            WHERE wm.workspace_id=?
+            ORDER BY
+                CASE WHEN wm.role='admin' THEN 0 ELSE 1 END,
+                wm.joined_at
+            """,
+            (workspace_id,)
+        ).fetchall()
+
+        return [dict(member) for member in members]
+
+@app.post("/api/workspaces/{workspace_id}/invite")
+def invite_workspace_member(
+    workspace_id: int,
+    body: WorkspaceInvite,
+    current_user: dict = Depends(get_current_user)
+):
+    email = str(body.email).strip().lower()
+
+    if email == current_user["email"].lower():
+        raise HTTPException(
+            400,
+            "You are already a member of this workspace"
+        )
+
+    with get_conn() as conn:
+        # Only workspace admins can invite members.
+        membership = conn.execute(
+            """
+            SELECT role
+            FROM workspace_members
+            WHERE workspace_id=? AND user_id=?
+            """,
+            (workspace_id, current_user["id"])
+        ).fetchone()
+
+        if not membership or membership["role"] != "admin":
+            raise HTTPException(
+                403,
+                "Only workspace admins can invite members"
+            )
+
+        existing_user = conn.execute(
+            "SELECT id FROM users WHERE email=? COLLATE NOCASE",
+            (email,)
+        ).fetchone()
+
+        if not existing_user:
+            raise HTTPException(
+                404,
+                "This email is not registered in MeetFlow yet"
+            )
+
+        existing_member = conn.execute(
+            """
+            SELECT id FROM workspace_members
+            WHERE workspace_id=? AND user_id=?
+            """,
+            (workspace_id, existing_user["id"])
+        ).fetchone()
+
+        if existing_member:
+            raise HTTPException(
+                409,
+                "This user is already a workspace member"
+            )
+
+        pending = conn.execute(
+            """
+            SELECT id FROM workspace_invitations
+            WHERE workspace_id=? AND email=? COLLATE NOCASE
+              AND status='pending'
+            """,
+            (workspace_id, email)
+        ).fetchone()
+
+        if pending:
+            raise HTTPException(
+                409,
+                "An invitation is already pending for this email"
+            )
+
+        token = secrets.token_urlsafe(32)
+        expires_at = (
+            datetime.now(timezone.utc) + timedelta(days=7)
+        ).isoformat()
+
+        conn.execute(
+            """
+            INSERT INTO workspace_invitations
+            (workspace_id, email, invited_by, token, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                workspace_id,
+                email,
+                current_user["id"],
+                token,
+                expires_at
+            )
+        )
+
+        workspace = conn.execute(
+            "SELECT name FROM workspaces WHERE id=?",
+            (workspace_id,)
+        ).fetchone()
+
+    # Invitation email will be connected in the next step.
+        email_subject = f"You have been invited to {workspace['name']}"
+
+    email_body = f"""
+Hello,
+
+You have been invited to join the workspace "{workspace['name']}"
+on MeetFlow.
+
+Your invitation details:
+
+Workspace: {workspace['name']}
+Invitation Token: {token}
+
+To accept this invitation:
+
+1. Log in to your MeetFlow account.
+2. Use the invitation token to accept the workspace invitation.
+
+This invitation expires in 7 days.
+
+Regards,
+MeetFlow Team
+"""
+
+    email_sent = send_email(
+        email,
+        email_subject,
+        email_body
+    )
+
+    return {
+        "message": "Invitation created successfully",
+        "workspace": workspace["name"],
+        "invited_email": email,
+        "email_sent": email_sent,
+        "invitation_token": token,
+        "expires_at": expires_at
+    }
+
+@app.post("/api/workspaces/accept-invitation")
+def accept_workspace_invitation(
+    body: dict,
+    current_user: dict = Depends(get_current_user)
+):
+    token = body.get("token", "").strip()
+
+    if not token:
+        raise HTTPException(400, "Invitation token is required")
+
+    with get_conn() as conn:
+        invitation = conn.execute(
+            """
+            SELECT *
+            FROM workspace_invitations
+            WHERE token=? AND status='pending'
+            """,
+            (token,)
+        ).fetchone()
+
+        if not invitation:
+            raise HTTPException(
+                404,
+                "Invalid or already used invitation"
+            )
+
+        if invitation["email"].lower() != current_user["email"].lower():
+            raise HTTPException(
+                403,
+                "This invitation belongs to another email"
+            )
+
+        expires_at = datetime.fromisoformat(invitation["expires_at"])
+
+        if datetime.now(timezone.utc) > expires_at:
+            conn.execute(
+                """
+                UPDATE workspace_invitations
+                SET status='expired'
+                WHERE id=?
+                """,
+                (invitation["id"],)
+            )
+            raise HTTPException(400, "Invitation has expired")
+
+        conn.execute(
+            """
+            INSERT INTO workspace_members
+            (workspace_id, user_id, role)
+            VALUES (?, ?, 'member')
+            """,
+            (invitation["workspace_id"], current_user["id"])
+        )
+
+        conn.execute(
+            """
+            UPDATE workspace_invitations
+            SET status='accepted', accepted_at=?
+            WHERE id=?
+            """,
+            (
+                datetime.now(timezone.utc).isoformat(),
+                invitation["id"]
+            )
+        )
+
+    return {
+        "message": "Workspace invitation accepted successfully",
+        "workspace_id": invitation["workspace_id"],
+        "role": "member"
+    }
+
 
 # ---------------- MEETING HELPERS ----------------
 
 
+
 def _meeting(conn, meeting_id: int, user_id: int) -> MeetingOut:
     m = conn.execute(
-        "SELECT * FROM meetings WHERE id=? AND user_id=?",
-        (meeting_id, user_id)
+        """
+        SELECT *
+        FROM meetings
+        WHERE id=?
+          AND (
+              user_id=?
+              OR EXISTS (
+                  SELECT 1
+                  FROM workspace_members wm
+                  WHERE wm.workspace_id = meetings.workspace_id
+                    AND wm.user_id = ?
+              )
+          )
+        """,
+        (meeting_id, user_id, user_id)
     ).fetchone()
 
     if not m:
         raise HTTPException(404, "Meeting not found")
 
     tasks = conn.execute(
-        "SELECT * FROM tasks WHERE meeting_id=? ORDER BY id",
+        """
+        SELECT *
+        FROM tasks
+        WHERE meeting_id=?
+        ORDER BY id
+        """,
         (meeting_id,)
     ).fetchall()
 
@@ -143,20 +480,23 @@ def _meeting(conn, meeting_id: int, user_id: int) -> MeetingOut:
 
 
 
+
+
 def _insert_meeting(
     conn,
     user_id: int,
     title: str,
     transcript: str,
     result: dict,
-    audio_file: str | None = None
+    audio_file: str | None = None,
+    workspace_id: int | None = None
 ) -> MeetingOut:
 
     cur = conn.execute(
         """INSERT INTO meetings
            (user_id, title, transcript, summary, decisions,
-            discussion_points, risks, deadlines, audio_file)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            discussion_points, risks, deadlines, audio_file, workspace_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             user_id,
             title,
@@ -166,7 +506,8 @@ def _insert_meeting(
             json.dumps(result.get("discussion_points", [])),
             json.dumps(result.get("risks", [])),
             json.dumps(result.get("deadlines", [])),
-            audio_file
+            audio_file,
+            workspace_id
         )
     )
 
@@ -176,7 +517,6 @@ def _insert_meeting(
         owner = t.get("owner") or "Unassigned"
         suggested_owner = t.get("suggested_owner")
 
-        # Explicitly assigned tasks do not need a suggestion.
         if owner != "Unassigned":
             suggested_owner = None
             assignment_status = "explicit"
@@ -205,7 +545,11 @@ def _insert_meeting(
 
     return _meeting(conn, mid, user_id)
 
+
 # ---------------- MEETINGS ----------------
+
+
+
 
 @app.post("/api/meetings", response_model=MeetingOut)
 def create_meeting(
@@ -215,15 +559,30 @@ def create_meeting(
     result = extract(body.transcript)
 
     with get_conn() as conn:
+        if body.workspace_id is not None:
+            membership = conn.execute(
+                """
+                SELECT id
+                FROM workspace_members
+                WHERE workspace_id=? AND user_id=?
+                """,
+                (body.workspace_id, current_user["id"])
+            ).fetchone()
+
+            if not membership:
+                raise HTTPException(
+                    403,
+                    "You are not a member of this workspace"
+                )
+
         return _insert_meeting(
             conn,
             current_user["id"],
             body.title,
             body.transcript,
-            result
+            result,
+            workspace_id=body.workspace_id
         )
-
-
 @app.get("/api/meetings")
 def list_meetings(
     q: str = "",
@@ -239,22 +598,40 @@ def list_meetings(
                 m.audio_file IS NOT NULL AS has_audio,
                 COUNT(t.id) AS tasks,
                 COALESCE(SUM(t.approval='pending'), 0) AS pending,
-                COALESCE(SUM(t.approval='approved' AND t.status='done'), 0) AS done
+                COALESCE(
+                    SUM(t.approval='approved' AND t.status='done'),
+                    0
+                ) AS done
             FROM meetings m
             LEFT JOIN tasks t ON t.meeting_id = m.id
-            WHERE m.user_id=?
-              AND (
-                  instr(lower(m.title || ' ' || m.transcript), lower(?)) > 0
-                  OR ? = ''
-              )
+            WHERE (
+                m.user_id=?
+                OR EXISTS (
+                    SELECT 1
+                    FROM workspace_members wm
+                    WHERE wm.workspace_id = m.workspace_id
+                      AND wm.user_id = ?
+                )
+            )
+            AND (
+                instr(
+                    lower(m.title || ' ' || m.transcript),
+                    lower(?)
+                ) > 0
+                OR ? = ''
+            )
             GROUP BY m.id
             ORDER BY m.id DESC
             """,
-            (current_user["id"], q, q)
+            (
+                current_user["id"],
+                current_user["id"],
+                q,
+                q
+            )
         ).fetchall()
 
         return [dict(r) for r in rows]
-
 
 @app.get("/api/meetings/{meeting_id}", response_model=MeetingOut)
 def get_meeting(
@@ -264,6 +641,18 @@ def get_meeting(
     with get_conn() as conn:
         return _meeting(conn, meeting_id, current_user["id"])
 
+
+
+@app.get("/api/meetings/{meeting_id}/audio")
+def meeting_audio(
+    meeting_id: int,
+    current_user: dict = Depends(get_current_user)
+):
+    return _audio_response(
+        "meetings",
+        meeting_id,
+        current_user["id"]
+    )
 
 @app.delete("/api/meetings/{meeting_id}")
 def delete_meeting(
@@ -290,16 +679,41 @@ def delete_meeting(
 
 # ---------------- AUDIO ----------------
 
+
 def _audio_response(table: str, row_id: int, user_id: int):
-    # Only these internal table names are permitted.
     if table not in {"meetings", "audio_drafts"}:
         raise HTTPException(400, "Invalid audio source")
 
     with get_conn() as conn:
-        row = conn.execute(
-            f"SELECT audio_file FROM {table} WHERE id=? AND user_id=?",
-            (row_id, user_id)
-        ).fetchone()
+
+        if table == "meetings":
+            row = conn.execute(
+                """
+                SELECT audio_file
+                FROM meetings
+                WHERE id=?
+                  AND (
+                      user_id=?
+                      OR EXISTS (
+                          SELECT 1
+                          FROM workspace_members wm
+                          WHERE wm.workspace_id = meetings.workspace_id
+                            AND wm.user_id = ?
+                      )
+                  )
+                """,
+                (row_id, user_id, user_id)
+            ).fetchone()
+
+        else:
+            row = conn.execute(
+                """
+                SELECT audio_file
+                FROM audio_drafts
+                WHERE id=? AND user_id=?
+                """,
+                (row_id, user_id)
+            ).fetchone()
 
     if (
         not row
@@ -309,14 +723,6 @@ def _audio_response(table: str, row_id: int, user_id: int):
         raise HTTPException(404, "Audio not found")
 
     return FileResponse(audio.upload_dir() / row["audio_file"])
-
-
-@app.get("/api/meetings/{meeting_id}/audio")
-def meeting_audio(
-    meeting_id: int,
-    current_user: dict = Depends(get_current_user)
-):
-    return _audio_response("meetings", meeting_id, current_user["id"])
 
 
 @app.post("/api/audio")
@@ -414,13 +820,14 @@ def approve_draft(
             raise HTTPException(409, "Draft was already approved or rejected")
 
         return _insert_meeting(
-            conn,
-            user_id,
-            body.title,
-            body.transcript,
-            result,
-            row["audio_file"]
-        )
+    conn,
+    user_id,
+    body.title,
+    body.transcript,
+    result,
+    audio_file=row["audio_file"],
+    workspace_id=body.workspace_id
+)
 
 
 @app.delete("/api/audio/{draft_id}")
@@ -449,6 +856,7 @@ def reject_draft(
 # ---------------- TASKS ----------------
 
 @app.get("/api/tasks", response_model=list[TaskOut])
+
 def list_tasks(
     status: str | None = None,
     owner: str | None = None,
@@ -459,9 +867,21 @@ def list_tasks(
         SELECT tasks.*
         FROM tasks
         JOIN meetings ON meetings.id = tasks.meeting_id
-        WHERE meetings.user_id=?
+        WHERE (
+            meetings.user_id = ?
+            OR EXISTS (
+                SELECT 1
+                FROM workspace_members wm
+                WHERE wm.workspace_id = meetings.workspace_id
+                AND wm.user_id = ?
+            )
+        )
     """
-    args = [current_user["id"]]
+
+    args = [
+        current_user["id"],
+        current_user["id"]
+    ]
 
     if approval:
         query += " AND tasks.approval=?"
@@ -475,7 +895,12 @@ def list_tasks(
         query += " AND tasks.owner=?"
         args.append(owner)
 
-    query += " ORDER BY tasks.due_date IS NULL, tasks.due_date, tasks.id"
+    query += """
+        ORDER BY
+            tasks.due_date IS NULL,
+            tasks.due_date,
+            tasks.id
+    """
 
     with get_conn() as conn:
         rows = conn.execute(query, args).fetchall()
@@ -485,6 +910,8 @@ def list_tasks(
 
 
 @app.patch("/api/tasks/{task_id}", response_model=TaskOut)
+
+
 def update_task(
     task_id: int,
     body: TaskUpdate,
@@ -512,14 +939,26 @@ def update_task(
     with get_conn() as conn:
         task = conn.execute(
             """
-            SELECT tasks.*, meetings.title AS meeting_title,
-                   users.email AS creator_email
+            SELECT
+                tasks.*,
+                meetings.title AS meeting_title,
+                meetings.workspace_id,
+                users.email AS creator_email
             FROM tasks
             JOIN meetings ON meetings.id = tasks.meeting_id
             JOIN users ON users.id = meetings.user_id
-            WHERE tasks.id=? AND meetings.user_id=?
+            WHERE tasks.id=?
+              AND (
+                  meetings.user_id=?
+                  OR EXISTS (
+                      SELECT 1
+                      FROM workspace_members wm
+                      WHERE wm.workspace_id = meetings.workspace_id
+                        AND wm.user_id = ?
+                  )
+              )
             """,
-            (task_id, user_id)
+            (task_id, user_id, user_id)
         ).fetchone()
 
         if not task:
@@ -528,13 +967,45 @@ def update_task(
         old_owner = task["owner"]
         old_approval = task["approval"]
 
+        # Assign the task to a registered workspace member.
+        if "assigned_to_user_id" in fields:
+            assigned_user_id = fields["assigned_to_user_id"]
+
+            if not task["workspace_id"]:
+                raise HTTPException(
+                    400,
+                    "This meeting is not linked to a workspace"
+                )
+
+            member = conn.execute(
+                """
+                SELECT u.id, u.email
+                FROM users u
+                JOIN workspace_members wm
+                    ON wm.user_id = u.id
+                WHERE u.id = ?
+                  AND wm.workspace_id = ?
+                """,
+                (assigned_user_id, task["workspace_id"])
+            ).fetchone()
+
+            if not member:
+                raise HTTPException(
+                    400,
+                    "The selected user is not a member of this workspace"
+                )
+
+            fields["owner"] = member["email"]
+            fields["assignment_status"] = "manually_assigned"
+
         assignment_status = fields.get("assignment_status")
 
         if assignment_status:
             if assignment_status == "accepted":
-                if "owner" in fields:
+                if "owner" in fields and "assigned_to_user_id" not in fields:
                     raise HTTPException(
-                        400, "Do not provide an owner when accepting a suggestion"
+                        400,
+                        "Do not provide an owner when accepting a suggestion"
                     )
 
                 if not task["suggested_owner"]:
@@ -542,7 +1013,8 @@ def update_task(
                         400, "No suggested owner is available"
                     )
 
-                fields["owner"] = task["suggested_owner"]
+                if "assigned_to_user_id" not in fields:
+                    fields["owner"] = task["suggested_owner"]
 
             elif assignment_status == "manually_assigned":
                 if not fields.get("owner"):
@@ -552,6 +1024,7 @@ def update_task(
 
             elif assignment_status == "unassigned":
                 fields["owner"] = "Unassigned"
+                fields["assigned_to_user_id"] = None
 
             else:
                 raise HTTPException(
@@ -585,11 +1058,8 @@ def update_task(
             UPDATE tasks
             SET {sets}
             WHERE id=?
-              AND meeting_id IN (
-                  SELECT id FROM meetings WHERE user_id=?
-              )
             """,
-            (*fields.values(), task_id, user_id)
+            (*fields.values(), task_id)
         )
 
         updated = conn.execute(
@@ -635,11 +1105,11 @@ Log in to MeetFlow to view the task."""
 
         creator_email = task["creator_email"]
 
-    # Send emails after the database transaction completes.
     for subject, message in notifications_to_send:
         send_email(creator_email, subject, message)
 
     return result
+
 
 
 @app.delete("/api/tasks/{task_id}")

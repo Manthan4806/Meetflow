@@ -18,6 +18,38 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Workspace management
+CREATE TABLE IF NOT EXISTS workspaces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS workspace_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id INTEGER NOT NULL REFERENCES workspaces(id)
+        ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id)
+        ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'member',
+    joined_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(workspace_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_invitations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id INTEGER NOT NULL REFERENCES workspaces(id)
+        ON DELETE CASCADE,
+    email TEXT NOT NULL COLLATE NOCASE,
+    invited_by INTEGER NOT NULL REFERENCES users(id),
+    token TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    expires_at TEXT NOT NULL,
+    accepted_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS meetings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER REFERENCES users(id),
@@ -134,14 +166,40 @@ def init_db():
             "TEXT DEFAULT 'pending'"
         )
 
+        # Workspace collaboration fields.
+        _add_column(
+            conn,
+            "meetings",
+            "workspace_id",
+            "INTEGER REFERENCES workspaces(id)"
+        )
+
+        _add_column(
+            conn,
+            "tasks",
+            "assigned_to_user_id",
+            "INTEGER REFERENCES users(id)"
+        )
+
         # Database indexes.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_meetings_user "
             "ON meetings(user_id)"
         )
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_audio_drafts_user "
             "ON audio_drafts(user_id)"
+        )
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workspace_members_user "
+            "ON workspace_members(user_id)"
+        )
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workspace_members_workspace "
+            "ON workspace_members(workspace_id)"
         )
 
 

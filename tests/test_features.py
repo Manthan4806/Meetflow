@@ -190,3 +190,187 @@ def test_smart_task_assignment(tmp_path, monkeypatch):
         )
 
         assert response.status_code == 400
+
+def test_user_data_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "isolation.db"))
+
+    with TestClient(app) as c:
+
+        # Register and log in User 1
+        headers1 = get_auth_headers(c)
+
+        # User 1 creates a meeting
+        response = c.post(
+            "/api/meetings",
+            json={
+                "title": "Private Meeting",
+                "transcript": "Prepare the project report by Friday."
+            },
+            headers=headers1
+        )
+
+        assert response.status_code == 200
+        meeting_id = response.json()["id"]
+
+        # Register and log in User 2
+        email = "second_test@example.com"
+        password = "TestPassword123"
+
+        c.post(
+            "/api/register",
+            json={"email": email, "password": password}
+        )
+
+        login = c.post(
+            "/api/login",
+            data={"username": email, "password": password}
+        )
+
+        assert login.status_code == 200
+
+        headers2 = {
+            "Authorization": f"Bearer {login.json()['access_token']}"
+        }
+
+        # User 2 must not access User 1's meeting
+        response = c.get(
+            f"/api/meetings/{meeting_id}",
+            headers=headers2
+        )
+
+        assert response.status_code == 404
+
+def test_workspace_flow(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "workspace.db"))
+
+    # Prevent real emails during testing
+    monkeypatch.setattr(
+        main_module,
+        "send_email",
+        lambda *args: True
+    )
+
+    with TestClient(app) as c:
+
+        # User 1: Workspace admin
+        admin_headers = get_auth_headers(c)
+
+        workspace_response = c.post(
+            "/api/workspaces",
+            json={"name": "Test Workspace"},
+            headers=admin_headers
+        )
+
+        assert workspace_response.status_code == 200
+        workspace_id = workspace_response.json()["id"]
+
+        # Register User 2
+        email = "workspace_member@example.com"
+        password = "TestPassword123"
+
+        response = c.post(
+            "/api/register",
+            json={"email": email, "password": password}
+        )
+        assert response.status_code == 200
+
+        login = c.post(
+            "/api/login",
+            data={"username": email, "password": password}
+        )
+        assert login.status_code == 200
+
+        member_headers = {
+            "Authorization": f"Bearer {login.json()['access_token']}"
+        }
+
+        # Admin invites User 2
+        invite = c.post(
+            f"/api/workspaces/{workspace_id}/invite",
+            json={"email": email},
+            headers=admin_headers
+        )
+
+        assert invite.status_code == 200
+        assert invite.json()["email_sent"] is True
+
+        token = invite.json()["invitation_token"]
+
+        # User 2 accepts invitation
+        accept = c.post(
+            "/api/workspaces/accept-invitation",
+            json={"token": token},
+            headers=member_headers
+        )
+
+        assert accept.status_code == 200
+
+        # Verify workspace membership
+        members = c.get(
+            f"/api/workspaces/{workspace_id}/members",
+            headers=member_headers
+        )
+
+        assert members.status_code == 200
+        assert len(members.json()) == 2
+
+        # Admin creates a shared meeting
+        meeting = c.post(
+            "/api/meetings",
+            json={
+                "title": "Shared Meeting",
+                "transcript": "Prepare the deployment report by Friday.",
+                "workspace_id": workspace_id
+            },
+            headers=admin_headers
+        )
+
+        assert meeting.status_code == 200
+        meeting_id = meeting.json()["id"]
+
+        # Member can access shared meeting
+        shared = c.get(
+            f"/api/meetings/{meeting_id}",
+            headers=member_headers
+        )
+
+        assert shared.status_code == 200
+
+        # Register User 3: Non-member
+        email3 = "outsider@example.com"
+
+        c.post(
+            "/api/register",
+            json={
+                "email": email3,
+                "password": password
+            }
+        )
+
+        login3 = c.post(
+            "/api/login",
+            data={
+                "username": email3,
+                "password": password
+            }
+        )
+
+        outsider_headers = {
+            "Authorization": f"Bearer {login3.json()['access_token']}"
+        }
+
+        # Non-member cannot access workspace members
+        response = c.get(
+            f"/api/workspaces/{workspace_id}/members",
+            headers=outsider_headers
+        )
+
+        assert response.status_code == 403
+
+        # Non-member cannot access shared meeting
+        response = c.get(
+            f"/api/meetings/{meeting_id}",
+            headers=outsider_headers
+        )
+
+        assert response.status_code == 404
